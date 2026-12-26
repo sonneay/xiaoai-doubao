@@ -1,0 +1,18 @@
+# secrets, device backups and generated artifacts must never be committed
+.secrets/
+.local/
+state/
+logs/
+backup/
+images/
+models/
+www/
+tool/
+driver/
+build/
+deploy/
+__pycache__/
+*.pyc
+*.pyo
+*.log
+.DS_Store
