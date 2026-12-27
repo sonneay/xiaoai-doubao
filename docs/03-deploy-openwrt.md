@@ -88,13 +88,15 @@ python tools/render_init.py --url http://<OPENWRT_IP>/xiaoai-lx06.tar.gz
 ```
 
 读取 `templates/init_lx06.sh`，把 `__PKG_URL__` 和由包计算的
-`__PKG_SHA256__` 填好，写到 `deploy/init.sh`。模板含：
+`__PKG_SHA256__` 填好，写到 `deploy/init.sh`。模板（v4，12-27 更新）含：
 
 - 从 HTTP 地址下载运行包到 `/tmp/xiaoai-lx06.tar.gz.part`；
 - 下载后的 **SHA-256 比对**（避免完整性问题或跑到被改过的包）；
 - `chmod 700 /data/xiaoai-plus/usage`（否则会话会被拒绝，见排障）；
+- 程序本体从 `/data` 上的 squashfs 镜像 loop 挂载，失败时回退到 `/tmp` 里的普通二进制（见第 10 节）；
 - 解压后、启动程序前：96 MiB zram（lzo）+ `swappiness=100` + drop caches；
-- 原来的守护循环（程序崩溃自动重启，600 秒内 5 次退出则停止）。
+- 原来的守护循环（程序崩溃自动重启，600 秒内 5 次退出则停止），豆包进程 `oom_score_adj=300`
+  （原厂进程保持 0，内存耗尽时只牺牲豆包）。
 
 ## 5. 上传并启动
 
@@ -177,3 +179,90 @@ python tools/check_volc_ws.py         # 只做 O2 WebSocket 握手鉴权（不�
 - 不要把 `/data/init.sh` 的地址改成这台电脑的临时服务长期依赖；OpenWrt 需在线。
 - 更换运行包后要重新运行 `render_init.py` 更新 `PKG_SHA256` 并重新上传 init。
 - 如果不继续用，把 `/data/init.sh` 移除/清空后重启即可停止豆包自启；原厂系统仍在。
+
+## 10. 运行镜像放 `/data`（init.sh v4，12-27 更新）
+
+`templates/init_lx06.sh` 现在是 v4：程序本体不再是 `/tmp` 里的普通文件，而是
+`/data/xiaoai-plus/xiaoai-plus.sqsh`（xz squashfs，约 7.0 MB），开机时 `mount -o loop,ro` 到
+`/tmp/xiaoai-plus/bin`。原因、构建方法和踩过的坑见 [02 §5](02-build-lx06.md#5-12-27-更新bullseye-工具链--闪存镜像v42当前在用)。
+
+### v4 多做了什么
+
+- **镜像的安装与校验**：运行包根目录带 `xiaoai-plus.sqsh` 时，首次启动校验 SHA-256 后原子地拷到 `/data`，
+  并写 `.sha256` 旁车文件；之后每次启动都重新校验镜像。手工放一个镜像到 `/data`（没有旁车文件）时，
+  按首次信任记录其哈希。
+- **省 `/tmp`**：镜像可用时，解压运行包会跳过里面的 `xiaoai_plus_speaker`（省约 19 MB tmpfs）；
+  挂载成功后再删掉 `/tmp` 里的镜像副本。
+- **失败回退**：镜像缺失 / 校验失败 / 挂载失败 → 照旧用 `/tmp/xiaoai-plus/xiaoai_plus_speaker`
+  （即 v4 之前的行为）。
+- **守护**：挂载点消失时重新挂载；程序仍以 `nice -n -10` 运行，但 `oom_score_adj = 300`
+  （原厂进程保持 0），内存耗尽时只牺牲豆包，原厂语音和 Wi-Fi 不受牵连。
+- `MALLOC_ARENA_MAX=2`；每分钟一行的内存时序 `/tmp/memtrace.log`（纯 shell 内建，不 fork）。
+
+### 空间预算（先算再传）
+
+`/data` 闪存可用约 9.4 MB，镜像约 7.0 MB，脚本要求装完后至少留 `DATA_RESERVE_KB=1536` KB 给小米自己的
+日志。也就是说 **`/data` 放不下两份镜像**：更新必须“先删旧的、再原位写入”，装完后只剩约 2.4 MB，
+中间不要断电。
+
+### 更新镜像（一条 SSH 连接）
+
+```powershell
+$env:XIAOAI_HOST = "<LX06_IP>"
+python tools/lx06/image_redeploy.py --image build\xiaoai-plus.sqsh --yes --selftest --measure
+```
+
+顺序：停守护和程序 → 卸载 → 删旧镜像 → 原位上传 → 校验 → 写 `.sha256` →
+`sh /data/init.sh --no-download` 重启 → 检查挂载/进程/日志。上传后校验不过会把坏文件删掉，
+下次正常开机自动回退到运行包里的普通二进制。`--selftest` 会跑一次 `--crash-selftest`
+（故意触发 `std::terminate`：应看到 `[crash]` 行、rc=134、约 1 秒退出）；`--measure` 多测 2 分钟
+（寄存器转储次数、syslog 增长、CPU、内存）。不加 `--yes` 时会先要你确认。
+
+### 换回 `/tmp` 里的普通程序
+
+```sh
+kill $(cat /tmp/xiaoai-init.pid)          # 停守护
+kill $(pidof xiaoai_plus_speaker)         # 停程序
+umount /tmp/xiaoai-plus/bin
+rm -f /data/xiaoai-plus/xiaoai-plus.sqsh /data/xiaoai-plus/xiaoai-plus.sqsh.sha256
+```
+
+然后重启音箱，init.sh 会从运行包解出普通二进制（路由器上的包不要带 `xiaoai-plus.sqsh`）。
+
+### 唤醒词表和灵敏度
+
+词表里每条唤醒词自带阈值，`config.ini` 的 `kws_threshold` 只是全局缺省值。上游词表
+`keywords/keywords_doubao_repeat_end.txt` 里：4 条标准发音“豆包豆包”是 `#0.10`，4 条容错发音
+（`dōu` / `bǎo` 变体）是 `#0.18`。实测离得远一点、说得轻一点时，命中的总是容错发音，
+0.18 经常差一点（得分 0.12–0.19）。`templates/keywords_doubao_repeat_end.txt` 把这 4 条降到
+**0.12**，其余不变。
+
+把词表放到 `/data`（不要改 `/tmp` 里的运行目录，重启就没了），同一条连接里切换配置并重启程序：
+
+```powershell
+python tools/lx06/put_files.py --run tools\lx06\device\apply_sensitive_keywords.sh `
+    templates\keywords_doubao_repeat_end.txt /data/xiaoai-plus/keywords_doubao_repeat_end.txt
+```
+
+设备脚本把 `config.ini` 的 `keywords_file` 指向新词表（原配置留作 `config.ini.before-kws`），
+然后结束程序进程，守护 5 秒后重新拉起并重读配置。日志里新的 `kws-score` 行应显示
+`threshold=0.120000`（`python tools/lx06/remote_run.py tools\lx06\device\check_doubao.sh`）。
+
+代价：电视或聊天里相似的音更容易误唤醒。多了就回退：
+`cd /data/xiaoai-plus && cp -p config.ini.before-kws config.ini && chmod 600 config.ini && kill $(pidof xiaoai_plus_speaker)`。
+还不够灵敏时的下一个旋钮是 `s32_shift`（13 → 12，约 +6 dB）。小米的远场唤醒是针对 6 麦阵列的私有模型，
+开源唤醒模型在距离上仍有差距。
+
+## 11. 少开 SSH 连接
+
+116 MB 内存的机器上，每次 SSH 登录都是一笔内存开销；排查时尽量把多条命令写成一个脚本、用一条连接跑完：
+
+```powershell
+python tools/lx06/remote_run.py tools\lx06\device\remote_verify.sh   # 只读：内存/zram/进程/日志/dmesg
+python tools/lx06/remote_run.py tools\lx06\device\check_doubao.sh     # 只读：豆包唤醒记录、kws 得分、崩溃标记
+python tools/lx06/remote_run.py tools\lx06\device\monitor_10min.sh    # 只读：逐秒采样 10 分钟（配合语音测试）
+python tools/lx06/pull_files.py /data/log/messages.0.gz               # 取文件到 logs\pulled-*（含设备信息，不要公开）
+```
+
+`remote_run.py` 默认把输出里像密钥的值（`api_key=`、`token=`、`Authorization:` 等）打码；
+Git Bash 下传以 `/` 开头的路径时要在命令前加 `MSYS_NO_PATHCONV=1`，否则路径会被改写成 Windows 路径。

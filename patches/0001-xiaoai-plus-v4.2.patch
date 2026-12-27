@@ -1,0 +1,533 @@
+diff --git a/xiaoai-plus/CMakeLists.txt b/xiaoai-plus/CMakeLists.txt
+index f59efb4..0efb6ed 100644
+--- a/xiaoai-plus/CMakeLists.txt
++++ b/xiaoai-plus/CMakeLists.txt
+@@ -197,12 +197,23 @@ if(CMAKE_CROSSCOMPILING)
+ endif()
+ 
+ # --- main executable ---
+-add_executable(xiaoai_plus_speaker src/main.cpp)
++# The compat symbols must be objects on the command line: they satisfy references that only appear
++# when onnxruntime.a is scanned later, so nothing would pull them out of the core archive.
++add_executable(xiaoai_plus_speaker src/main.cpp src/compat/gcc11_symbols.cpp src/compat/crash_diag.cpp)
+ target_link_libraries(xiaoai_plus_speaker PRIVATE xiaoai_plus_core)
+ 
+ # Fully static binary so it runs on older glibc devices (device has glibc 2.25)
+ if(CMAKE_CROSSCOMPILING)
+   target_link_options(xiaoai_plus_speaker PRIVATE -static -Wl,-z,noexecstack)
++  # glibc 2.31 (bullseye) probes clock_nanosleep_time64 on 32-bit ARM on every sleep and falls back
++  # on ENOSYS; the target's 4.9 kernel logs a register dump per probe. Route sleeps through the compat file.
++  target_link_options(xiaoai_plus_speaker PRIVATE -Wl,--wrap=nanosleep -Wl,--wrap=clock_nanosleep)
++  # libstdc++ refers to the pthread functions only through weak references, and the linker does
++  # not extract an archive member for one. With glibc < 2.34 (bullseye) the pthreads live in
++  # libpthread.a, so pthread_detach stayed undefined: the call in std::thread::detach() became a
++  # NOP, detach() always threw std::system_error, and every `std::thread(...).detach()` terminated
++  # the process on unwind. Make the reference strong. Harmless where libc provides the symbol.
++  target_link_options(xiaoai_plus_speaker PRIVATE -Wl,--undefined=pthread_detach)
+ endif()
+ 
+ # Local integration probe; never part of the resident binary or deployment.
+diff --git a/xiaoai-plus/src/app/app.cpp b/xiaoai-plus/src/app/app.cpp
+index ed4b547..6a94eba 100644
+--- a/xiaoai-plus/src/app/app.cpp
++++ b/xiaoai-plus/src/app/app.cpp
+@@ -8,11 +8,13 @@
+ #include <cstdlib>
+ #include <cmath>
+ #include <fstream>
++#include <functional>
+ #include <future>
+ #include <cstring>
+ #include <stdexcept>
+ #include <string_view>
+ #include <thread>
++#include <vector>
+ #include <csignal>
+ #include <spawn.h>
+ #include <sys/wait.h>
+@@ -32,6 +34,29 @@ namespace {
+ 
+ const auto kLog = xiaoai_plus::GetLogger("app");
+ 
++// Runs fn on a thread of its own. `std::thread(...).detach()` written as a temporary turns any
++// detach failure into std::terminate(): the still-joinable temporary is destroyed while the
++// exception unwinds. With pthread_detach missing from the static link that killed every Doubao
++// wake (2026-12-27). A failed detach is logged and the thread object is kept instead; the vector
++// is leaked on purpose because joinable members must not be destroyed at exit.
++std::mutex& StrayMutex() { static std::mutex mu; return mu; }
++std::vector<std::thread>& StrayThreads() {
++  static auto* stray = new std::vector<std::thread>();
++  return *stray;
++}
++
++void SpawnDetached(std::function<void()> fn) {
++  std::thread worker(std::move(fn));
++  try {
++    worker.detach();
++    return;
++  } catch (const std::exception& e) {
++    kLog->warn("worker thread detach failed: {}", e.what());
++  }
++  std::lock_guard<std::mutex> lock(StrayMutex());
++  StrayThreads().push_back(std::move(worker));
++}
++
+ void PauseMphelperBounded() {
+   pid_t pid = -1;
+   char arg0[] = "mphelper";
+@@ -68,7 +93,7 @@ class ListeningLed {
+     }
+     if (applied_ == desired_ || worker_running_) return;
+     worker_running_ = true;
+-    std::thread([]() {
++    SpawnDetached([]() {
+       while (true) {
+         LedMode prev = LedMode::kOff;
+         LedMode target = LedMode::kOff;
+@@ -101,7 +126,7 @@ class ListeningLed {
+           show(static_cast<int>(target));
+         }
+       }
+-    }).detach();
++    });
+   }
+ 
+   static void NativeTakeover() {
+@@ -111,10 +136,10 @@ class ListeningLed {
+     desired_ = LedMode::kOff;
+     applied_ = LedMode::kOff;
+     if (shut_2 || shut_3) {
+-      std::thread([shut_2, shut_3]() {
++      SpawnDetached([shut_2, shut_3]() {
+         if (shut_2) (void)std::system("ubus -t 1 call led shut '{\"L\":2}' >/dev/null 2>&1");
+         if (shut_3) (void)std::system("ubus -t 1 call led shut '{\"L\":3}' >/dev/null 2>&1");
+-      }).detach();
++      });
+     }
+   }
+ 
+diff --git a/xiaoai-plus/src/common/crash_diag.hpp b/xiaoai-plus/src/common/crash_diag.hpp
+new file mode 100644
+index 0000000..b6163f7
+--- /dev/null
++++ b/xiaoai-plus/src/common/crash_diag.hpp
+@@ -0,0 +1,14 @@
++#pragma once
++
++namespace xiaoai_plus::compat {
++
++// Installs a std::terminate handler and fatal-signal handlers that write the
++// raw return addresses of the crashing thread to stderr (symbolize offline
++// with addr2line against the unstripped binary), and makes the process
++// non-dumpable so a crash no longer blocks on the firmware's core pipe.
++void InstallCrashDiagnostics();
++
++// Destroys a joinable std::thread on purpose; used by --crash-selftest.
++void CrashSelftest();
++
++}  // namespace xiaoai_plus::compat
+diff --git a/xiaoai-plus/src/compat/crash_diag.cpp b/xiaoai-plus/src/compat/crash_diag.cpp
+new file mode 100644
+index 0000000..97e224a
+--- /dev/null
++++ b/xiaoai-plus/src/compat/crash_diag.cpp
+@@ -0,0 +1,271 @@
++#include "common/crash_diag.hpp"
++
++#include <elf.h>
++#include <execinfo.h>
++#include <fcntl.h>
++#include <signal.h>
++#include <sys/auxv.h>
++#include <sys/prctl.h>
++#include <sys/syscall.h>
++#include <ucontext.h>
++#include <unistd.h>
++
++#include <algorithm>
++#include <atomic>
++#include <chrono>
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <exception>
++#include <thread>
++
++namespace xiaoai_plus::compat {
++
++extern "C" {
++// Linker-provided end of the .text section (default linker script).
++extern char etext[] __attribute__((weak));
++}
++
++namespace {
++
++// Everything below runs on the crashing thread with other threads still
++// running, so only write(2)/read(2)/open(2)/close(2) and stack buffers are used.
++void Write(const char* s, size_t n) {
++  while (n > 0) {
++    const ssize_t w = write(STDERR_FILENO, s, n);
++    if (w <= 0) return;
++    s += w;
++    n -= static_cast<size_t>(w);
++  }
++}
++
++void WriteWord(const char* s) { Write(s, strlen(s)); }
++
++void WriteDecimal(long v) {
++  char buf[24];
++  size_t pos = sizeof(buf);
++  const bool negative = v < 0;
++  unsigned long u = negative ? 0UL - static_cast<unsigned long>(v) : static_cast<unsigned long>(v);
++  do {
++    buf[--pos] = static_cast<char>('0' + u % 10);
++    u /= 10;
++  } while (u);
++  if (negative) buf[--pos] = '-';
++  Write(buf + pos, sizeof(buf) - pos);
++}
++
++void WriteHex(uintptr_t v) {
++  char buf[2 + sizeof(uintptr_t) * 2];
++  buf[0] = '0';
++  buf[1] = 'x';
++  size_t pos = sizeof(buf);
++  do {
++    buf[--pos] = "0123456789abcdef"[v & 0xF];
++    v >>= 4;
++  } while (v);
++  Write(buf, 2);
++  Write(buf + pos, sizeof(buf) - pos);
++}
++
++std::atomic<uintptr_t> g_text_lo{0};
++std::atomic<uintptr_t> g_text_hi{0};
++
++void Dump(const char* tag) {
++  void* frames[32] = {};
++  // Exact innermost frames through the EHABI unwinder. It stops at the first
++  // libstdc++ function built without unwind tables (std::terminate itself),
++  // hence the stack scan below.
++  const int n = backtrace(frames, 32);
++  WriteWord("\n[crash] ");
++  WriteWord(tag);
++  WriteWord(" tid=");
++  WriteDecimal(static_cast<long>(syscall(SYS_gettid)));
++  WriteWord(" unwound=");
++  WriteDecimal(n);
++  WriteWord(":");
++  for (int i = 0; i < n; ++i) {
++    WriteWord(" ");
++    WriteHex(reinterpret_cast<uintptr_t>(frames[i]));
++  }
++  WriteWord("\n");
++}
++
++int HexVal(char c) {
++  if (c >= '0' && c <= '9') return c - '0';
++  if (c >= 'a' && c <= 'f') return c - 'a' + 10;
++  if (c >= 'A' && c <= 'F') return c - 'A' + 10;
++  return -1;
++}
++
++// [lo, hi) of the mapping that contains addr, from /proc/self/maps.
++bool MappingOf(uintptr_t addr, uintptr_t* lo, uintptr_t* hi) {
++  const int fd = open("/proc/self/maps", O_RDONLY);
++  if (fd < 0) return false;
++  char buf[2048];
++  char line[512];
++  size_t len = 0;
++  bool found = false;
++  ssize_t n;
++  while (!found && (n = read(fd, buf, sizeof(buf))) > 0) {
++    for (ssize_t i = 0; i < n && !found; ++i) {
++      const char c = buf[i];
++      if (c != '\n') {
++        if (len < sizeof(line) - 1) line[len++] = c;
++        continue;
++      }
++      line[len] = '\0';
++      len = 0;
++      // "<start>-<end> <perms> ..."
++      const size_t line_len = strlen(line);
++      uintptr_t start = 0, end = 0;
++      size_t k = 0;
++      int v;
++      while (k < line_len && line[k] != '-' && (v = HexVal(line[k])) >= 0) {
++        start = (start << 4) | static_cast<uintptr_t>(v);
++        ++k;
++      }
++      if (line[k] == '-') {
++        ++k;
++        while (k < line_len && line[k] != ' ' && (v = HexVal(line[k])) >= 0) {
++          end = (end << 4) | static_cast<uintptr_t>(v);
++          ++k;
++        }
++      }
++      if (start <= addr && addr < end) {
++        *lo = start;
++        *hi = end;
++        found = true;
++      }
++    }
++  }
++  close(fd);
++  return found;
++}
++
++// Print every word between sp and the top of the stack that looks like a
++// return address into this program's code. Unlike an unwind this crosses
++// library frames built without unwind tables; stale values are rare because
++// everything above sp belongs to live frames. Symbolize offline.
++void ScanStack(uintptr_t sp) {
++  uintptr_t lo = 0, hi = 0;
++  if (!MappingOf(sp, &lo, &hi)) {
++    WriteWord("[crash] stack mapping unknown\n");
++    return;
++  }
++  if (hi - sp > 262144) hi = sp + 262144;
++  const uintptr_t text_lo = g_text_lo.load();
++  const uintptr_t text_hi = g_text_hi.load();
++  WriteWord("[crash] stack=");
++  WriteHex(lo);
++  WriteWord("-");
++  WriteHex(hi);
++  WriteWord(" code addresses, innermost first:");
++  int shown = 0;
++  for (uintptr_t a = (sp + sizeof(uintptr_t) - 1) & ~(sizeof(uintptr_t) - 1);
++       a + sizeof(uintptr_t) <= hi && shown < 1024; a += sizeof(uintptr_t)) {
++    const uintptr_t w = *reinterpret_cast<const uintptr_t*>(a);
++    const uintptr_t pc = w & ~static_cast<uintptr_t>(1);  // Thumb return addresses carry bit 0
++    if (pc >= text_lo && pc < text_hi) {
++      WriteWord(" ");
++      WriteHex(pc);
++      ++shown;
++    }
++  }
++  WriteWord("\n");
++}
++
++void OnTerminate() {
++  Dump("terminate");
++  int marker = 0;
++  ScanStack(reinterpret_cast<uintptr_t>(&marker));
++  // Back to the default outcome, now without a core dump (see below).
++  signal(SIGABRT, SIG_DFL);
++  abort();
++}
++
++void OnFatalSignal(int sig, siginfo_t* info, void* ctx) {
++  Dump("signal");
++  if (ctx) {
++    const auto* uc = static_cast<const ucontext_t*>(ctx);
++    WriteWord("[crash] sig=");
++    WriteDecimal(sig);
++    WriteWord(" pc=");
++    WriteHex(uc->uc_mcontext.arm_pc);
++    WriteWord(" lr=");
++    WriteHex(uc->uc_mcontext.arm_lr);
++    WriteWord(" sp=");
++    WriteHex(uc->uc_mcontext.arm_sp);
++    WriteWord(" fault=");
++    WriteHex(reinterpret_cast<uintptr_t>(info ? info->si_addr : nullptr));
++    WriteWord("\n");
++    // Scanning from the interrupted sp skips the handler frames and the
++    // kernel's signal frame, which the unwinder cannot cross on ARM.
++    ScanStack(uc->uc_mcontext.arm_sp);
++  }
++  signal(sig, SIG_DFL);
++  raise(sig);
++}
++
++}  // namespace
++
++void InstallCrashDiagnostics() {
++  // A non-dumpable process is skipped by do_coredump(). Without this the
++  // firmware's pipe helper (|/bin/ash /usr/bin/coredump.sh) kept the dying
++  // process around for ~36 s although RLIMIT_CORE is 0, which the kernel
++  // ignores for pipe handlers.
++  (void)prctl(PR_SET_DUMPABLE, 0, 0, 0, 0);
++
++  // Executable PT_LOAD segments of this static, non-PIE program.
++  const auto* ph = reinterpret_cast<const Elf32_Phdr*>(getauxval(AT_PHDR));
++  const unsigned long count = static_cast<unsigned long>(getauxval(AT_PHNUM));
++  uintptr_t lo = ~uintptr_t{0}, hi = 0;
++  for (unsigned long i = 0; ph && i < count; ++i) {
++    if (ph[i].p_type != PT_LOAD || !(ph[i].p_flags & PF_X)) continue;
++    lo = std::min<uintptr_t>(lo, ph[i].p_vaddr);
++    hi = std::max<uintptr_t>(hi, ph[i].p_vaddr + ph[i].p_memsz);
++  }
++  // The executable segment also holds .rodata; stop at the end of .text so
++  // string pointers on the stack are not mistaken for return addresses.
++  const uintptr_t end_of_text = reinterpret_cast<uintptr_t>(etext);
++  if (end_of_text > lo && end_of_text < hi) hi = end_of_text;
++  g_text_lo.store(lo);
++  g_text_hi.store(hi);
++
++  std::set_terminate(OnTerminate);
++  struct sigaction sa {};
++  sa.sa_sigaction = OnFatalSignal;
++  sa.sa_flags = SA_SIGINFO | SA_RESETHAND;
++  sigemptyset(&sa.sa_mask);
++  (void)sigaction(SIGABRT, &sa, nullptr);
++  (void)sigaction(SIGSEGV, &sa, nullptr);
++  (void)sigaction(SIGBUS, &sa, nullptr);
++  (void)sigaction(SIGFPE, &sa, nullptr);
++  (void)sigaction(SIGILL, &sa, nullptr);
++}
++
++void CrashSelftest() {
++  // Part 1: detaching a thread must work. A static link against glibc < 2.34 loses pthread_detach
++  // unless it is referenced strongly (see CMakeLists.txt), and then detach() always throws.
++  bool detached = false;
++  try {
++    std::thread probe([] { std::this_thread::sleep_for(std::chrono::milliseconds(20)); });
++    probe.detach();
++    detached = true;
++  } catch (const std::exception& e) {
++    std::fputs("crash selftest: detach BROKEN: ", stderr);
++    std::fputs(e.what(), stderr);
++    std::fputs("\n", stderr);
++  }
++  if (detached) std::fputs("crash selftest: detach ok\n", stderr);
++  std::this_thread::sleep_for(std::chrono::milliseconds(100));
++  // Part 2: the std::terminate path.
++  std::thread worker([] {
++    while (true) std::this_thread::sleep_for(std::chrono::seconds(1));
++  });
++  std::this_thread::sleep_for(std::chrono::milliseconds(50));
++  std::fputs("crash selftest: destroying a joinable thread\n", stderr);
++  // worker is destroyed still joinable here: std::terminate().
++}
++
++}  // namespace xiaoai_plus::compat
+diff --git a/xiaoai-plus/src/compat/gcc11_symbols.cpp b/xiaoai-plus/src/compat/gcc11_symbols.cpp
+new file mode 100644
+index 0000000..6ffaf9b
+--- /dev/null
++++ b/xiaoai-plus/src/compat/gcc11_symbols.cpp
+@@ -0,0 +1,52 @@
++// Symbols that objects compiled against GCC 11 / glibc 2.32+ headers expect from libstdc++ / libc.
++// The prebuilt onnxruntime static library (Arm GCC 11.2 toolchain) is linked into this binary; with
++// an older final-link toolchain (bullseye: GCC 10.2, glibc 2.31) these three are missing.
++// All are weak, so a newer toolchain keeps its own strong definitions.
++#include <cerrno>
++#include <ctime>
++#include <new>
++#include <string>
++#include <sys/syscall.h>
++#include <unistd.h>
++
++extern "C" {
++// glibc >= 2.32: libstdc++ 11 inline code reads it to skip atomics while single-threaded.
++// 0 means "multi-threaded": every such fast path stays fully thread-safe.
++__attribute__((weak)) int __libc_single_threaded = 0;
++
++// libstdc++ 11 (GLIBCXX_3.4.29): size check of `new T[n]`.
++// Mangled name written out because GCC 10 declares this function inline in <new>.
++extern "C" __attribute__((weak)) void _ZSt28__throw_bad_array_new_lengthv() { throw std::bad_array_new_length(); }
++
++// libstdc++ 11 (C++20): shrink request, i.e. capacity -> size().
++extern "C" __attribute__((weak)) void _ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEE7reserveEv(std::string* self) {
++  self->shrink_to_fit();
++}
++}
++
++// glibc 2.31 on 32-bit ARM still tries clock_nanosleep_time64 (syscall 407) on every sleep and
++// falls back on ENOSYS; the LX06's 4.9 kernel logs a register dump for each attempt, which was
++// 98% of syslog. The binary is linked with -Wl,--wrap=nanosleep/--wrap=clock_nanosleep so every
++// sleep goes straight to the 32-bit syscall. clock_nanosleep(2) returns 0 or the error number.
++namespace {
++int raw_clock_nanosleep(clockid_t clock_id, int flags, const struct timespec* req, struct timespec* rem) {
++  const long r = syscall(SYS_clock_nanosleep, clock_id, flags, req, rem);
++  return r < 0 ? errno : static_cast<int>(r);
++}
++}  // namespace
++
++extern "C" {
++int __wrap_clock_nanosleep(clockid_t clock_id, int flags, const struct timespec* req, struct timespec* rem) {
++  return raw_clock_nanosleep(clock_id, flags, req, rem);
++}
++
++int __wrap_nanosleep(const struct timespec* req, struct timespec* rem) {
++  // C11 nanosleep: 0, or -1 with errno (glibc's own wrapper does the same conversion).
++  const int rc = raw_clock_nanosleep(CLOCK_REALTIME, 0, req, rem);
++  if (rc != 0) {
++    errno = rc;
++    return -1;
++  }
++  return 0;
++}
++}
+diff --git a/xiaoai-plus/src/main.cpp b/xiaoai-plus/src/main.cpp
+index f8a37f9..c42d706 100644
+--- a/xiaoai-plus/src/main.cpp
++++ b/xiaoai-plus/src/main.cpp
+@@ -8,6 +8,7 @@
+ #include <string>
+ #include <thread>
+ 
++#include "common/crash_diag.hpp"
+ #include "common/log.hpp"
+ 
+ #include "app/app.hpp"
+@@ -23,6 +24,8 @@ void SignalHandler(int) {
+ }  // namespace
+ 
+ int main(int argc, char** argv) {
++  // std::terminate / fatal signal handlers that log the crashing thread's return addresses.
++  xiaoai_plus::compat::InstallCrashDiagnostics();
+   std::signal(SIGPIPE, SIG_IGN);
+   std::string config_path;
+   std::string keywords_file;
+@@ -35,6 +38,7 @@ int main(int argc, char** argv) {
+   int kws_input_channel = -1;
+   float kws_threshold = 0.10f;
+   bool experimental_pcm_option = false;
++  bool crash_selftest = false;
+   for (int i = 1; i < argc; ++i) {
+     std::string arg = argv[i];
+     if (arg == "-c" && i + 1 < argc) {
+@@ -70,6 +74,8 @@ int main(int argc, char** argv) {
+       experimental_pcm_option = true;
+     } else if (arg == "--memory-selftest") {
+       memory_selftest = true;
++    } else if (arg == "--crash-selftest") {
++      crash_selftest = true;
+     } else if (arg == "--check-config") {
+       check_config = true;
+     } else if (arg == "--trial-once") {
+@@ -81,6 +87,11 @@ int main(int argc, char** argv) {
+       return 2;
+     }
+   }
++  if (crash_selftest) {
++    xiaoai_plus::compat::CrashSelftest();
++    return 0;
++  }
++
+   if ((kws_only && !config_path.empty()) || (!kws_only && !keywords_file.empty())) {
+     std::cerr << "--kws-only cannot read -c; --keywords-file requires --kws-only" << std::endl;
+     return 2;
+diff --git a/xiaoai-plus/src/memory/http.cpp b/xiaoai-plus/src/memory/http.cpp
+index 3cb0a1c..dfa60a8 100644
+--- a/xiaoai-plus/src/memory/http.cpp
++++ b/xiaoai-plus/src/memory/http.cpp
+@@ -128,8 +128,13 @@ Transport HttpsTransport(const config::Memory& cfg,const std::string& ca_file) {
+       if(n>0){wire.append(buffer,n);if(wire.size()>kCacheLimit+32768){Diagnostic("receive",phase,"size_limit");return {};}continue;}
+       int error=SSL_get_error(c.ssl,n);
+       // HTTP Connection: close also permits peers closing TCP without close_notify.
+-      if(error==SSL_ERROR_ZERO_RETURN || (error==SSL_ERROR_SYSCALL && n==0) ||
+-         (error==SSL_ERROR_SSL && ERR_GET_REASON(ERR_peek_error())==SSL_R_UNEXPECTED_EOF_WHILE_READING))break;
++      // OpenSSL 1.1.1 reports a missing close_notify as SSL_ERROR_SYSCALL; only 3.x names it.
++#ifdef SSL_R_UNEXPECTED_EOF_WHILE_READING
++      const bool unexpected_eof=error==SSL_ERROR_SSL && ERR_GET_REASON(ERR_peek_error())==SSL_R_UNEXPECTED_EOF_WHILE_READING;
++#else
++      const bool unexpected_eof=false;
++#endif
++      if(error==SSL_ERROR_ZERO_RETURN || (error==SSL_ERROR_SYSCALL && n==0) || unexpected_eof)break;
+       if(!Retry(c,n,deadline)){Diagnostic("receive",phase,Clock::now()>=deadline?"timeout":"io_error",error);return {};}
+     }
+     Diagnostic("receive",phase,"ok");phase=Clock::now();int status=0;std::string payload;

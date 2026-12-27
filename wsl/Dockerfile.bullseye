@@ -1,0 +1,42 @@
+# syntax=docker/dockerfile:1.4
+# Same layout as toolchain/Dockerfile, but on bullseye. Its glibc 2.31 static libc does not use the
+# time64 syscalls (clock_gettime64 etc.) that the LX06's 4.9 kernel lacks, so the "syscall 403"
+# register-dump flood is gone. One dump per process start remains: glibc probes syscall 403 once
+# and caches the ENOSYS (the bookworm build, glibc 2.36, printed one on every call).
+FROM --platform=linux/amd64 debian:bullseye-slim
+
+ENV DEBIAN_FRONTEND=noninteractive
+
+# bullseye is archived (LTS ended 2026-08): deb.debian.org returns 404 for the package versions
+# its index still lists, so pin both pockets to archive.debian.org and ignore the expired Release.
+RUN printf 'deb http://archive.debian.org/debian bullseye main\ndeb http://archive.debian.org/debian-security bullseye-security main\n' > /etc/apt/sources.list \
+    && rm -f /etc/apt/sources.list.d/* \
+    && apt-get -o Acquire::Check-Valid-Until=false -o APT::Update::Error-Mode=any -o Acquire::Retries=3 update
+
+RUN dpkg --add-architecture armhf \
+    && apt-get -o Acquire::Check-Valid-Until=false -o Acquire::Retries=3 update \
+    && apt-get install -y --no-install-recommends \
+      ca-certificates curl git xz-utils \
+      build-essential cmake ninja-build pkg-config python3 protobuf-compiler \
+      squashfs-tools \
+      crossbuild-essential-armhf \
+      libeigen3-dev \
+      libssl-dev:armhf zlib1g-dev:armhf \
+      libwebrtc-audio-processing-dev:armhf \
+    && rm -rf /var/lib/apt/lists/*
+
+# Distribution ARM headers/libraries suffice for a fully static build.
+RUN mkdir -p /opt/sysroot/usr/include /opt/sysroot/usr/lib/pkgconfig /opt/sysroot/lib \
+    && cp -a /usr/arm-linux-gnueabihf/include/. /opt/sysroot/usr/include/ \
+    && cp -a /usr/arm-linux-gnueabihf/lib/. /opt/sysroot/usr/lib/ \
+    && cp -a /usr/include/openssl /usr/include/zlib.h /usr/include/zconf.h /usr/include/webrtc_audio_processing /opt/sysroot/usr/include/ \
+    && cp -a /usr/include/arm-linux-gnueabihf/openssl/. /opt/sysroot/usr/include/openssl/ \
+    && cp -a /usr/lib/arm-linux-gnueabihf/*.a /opt/sysroot/usr/lib/ \
+    && cp -a /usr/arm-linux-gnueabihf/lib/ld-linux-armhf.so.3 /opt/sysroot/lib/
+
+ENV PKG_CONFIG_ALLOW_CROSS=1
+ENV PKG_CONFIG_SYSROOT_DIR=/opt/sysroot
+ENV PKG_CONFIG_LIBDIR=/opt/sysroot/usr/lib/pkgconfig:/opt/sysroot/lib/pkgconfig
+
+WORKDIR /workspace
+CMD ["/bin/bash"]

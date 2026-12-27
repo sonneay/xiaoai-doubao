@@ -16,8 +16,12 @@
 | 当前启动槽 | **boot1 → system1**（issue #8 原作者是 boot0 → system0） |
 | 写入范围 | 仅 `system1` 一次；不动 `system0`、boot 分区、环境变量，不切槽 |
 | 原厂 / 补丁镜像 | `317a5490…e2ef4` / `3fbcfcd8…4225`（见 [验证记录](docs/05-verification.md)） |
-| 运行方式 | `/etc/rc.local` → `/data/init.sh` → 从 OpenWrt HTTP 拉运行包 → SHA-256 校验 → 96 MiB zram → `xiaoai_plus_speaker` |
-| 实测通过 | 刷机回读、SSH、重启自启、豆包唤醒/对话（HTTP 101）、天气联网搜索、原厂“小爱同学”共存 |
+| 运行方式 | `/etc/rc.local` → `/data/init.sh`（v4）→ 从 OpenWrt HTTP 拉运行包并校验 SHA-256 → 96 MiB zram → 程序本体从 `/data` 上的 squashfs 镜像 loop 挂载 → `xiaoai_plus_speaker` |
+| 实测通过 | 刷机回读、SSH、重启自启、豆包唤醒/对话（HTTP 101）、天气联网搜索、原厂“小爱同学”共存；12-27 起小爱与豆包同时可用（v4.2） |
+
+> **12-27 更新**：音箱现在运行 bullseye（glibc 2.31）工具链构建的 **v4.2** —— 程序做成 squashfs 镜像放
+> `/data`，代码页不再压进 zram，原厂小爱和豆包同时可用。构建见 [02 §5](docs/02-build-lx06.md)，
+> 部署与镜像更新见 [03 §10](docs/03-deploy-openwrt.md)，整个排查过程见 [06](docs/06-handoff-20261227.md)。
 
 ## 为什么不是直接照抄 issue #8
 
@@ -31,9 +35,11 @@ system0，也没有 setenv/saveenv 或切换启动槽。其余步骤沿用了上
 ## 目录
 
 ```
-tools/        实测使用的自动化脚本（Python）
-templates/    改进后的 init.sh、config.ini 模板、zram swapon 源码
-docs/         步骤、排障和验证记录
+tools/        实测使用的自动化脚本（Python）；tools/lx06/ 是单连接 SSH 辅助脚本和设备端检查脚本
+templates/    init.sh 模板（v4）、config.ini 模板、zram swapon 源码、更灵敏的唤醒词表
+wsl/          bullseye 工具链与构建脚本（Dockerfile、sherpa-onnx、主程序、squashfs 打包、符号化、弱符号审计）
+patches/      相对上游 dudulabubu/lx06-xiaomi-doubao（9222e911）的源码补丁
+docs/         步骤、排障和验证记录、交接文档
 requirements.txt
 ```
 
@@ -47,6 +53,7 @@ requirements.txt
 3. **部署到音箱 + OpenWrt 托管** → [docs/03-deploy-openwrt.md](docs/03-deploy-openwrt.md)
 4. **遇到的问题与修复** → [docs/04-troubleshooting.md](docs/04-troubleshooting.md)
 5. **本次实测记录 / 哈希** → [docs/05-verification.md](docs/05-verification.md)
+6. **低内存调优与豆包崩溃排查全过程（交接文档）** → [docs/06-handoff-20261227.md](docs/06-handoff-20261227.md)
 
 环境变量（在 PowerShell 用 `$env:XIAOAI_HOST=...`，bash 用 `export ...`）：
 
@@ -63,7 +70,7 @@ Key 只放在 `.secrets/`（已忽略）：`volc_key.txt`（语音 O2 Key，UUID
 ## 特别提醒
 
 - **不要留下公开的默认 SSH 密码**。open-xiaoai 补丁默认 `root / open-xiaoai`；改成自己的密码或只允许可信局域网。
-- `/data/init.sh` 每次开机都会下载运行包，所以 OpenWrt（或任何 HTTP(S) 主机）必须在线；更换镜像/地址时要同时更新 `PKG_SHA256`。
+- `/data/init.sh` 每次开机都会下载运行包（模型等仍在 `/tmp`），所以 OpenWrt（或任何 HTTP(S) 主机）必须在线；更换运行包/地址时要同时更新 `PKG_SHA256`。程序本体在 `/data` 的镜像里，更新镜像用 `python tools/lx06/image_redeploy.py`；`/data` 只剩约 9 MB，放不下两份镜像。
 - 系统更新已被 `03-ota.patch` 拦掉；不要切回未打补丁的槽位，也可在米家 App 里关闭自动升级作为第二层。
 - 低内存机型务必保留 `init.sh` 里的 zram 和 usage 权限修复，否则会 OOM 或报 `daily usage read failed`。
 

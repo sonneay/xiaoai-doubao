@@ -17,5 +17,14 @@ binaries or API keys are redistributed here.
 
 The `templates/init_lx06.sh` in this repository is derived from
 `dudulabubu/lx06-xiaomi-doubao/scripts/init_lx06.sh` (MIT) and adds a SHA-256
-check, zram setup and the private usage-directory fix described in
-`docs/04-troubleshooting.md`.
+check, zram setup, the private usage-directory fix and the squashfs runtime
+image described in `docs/04-troubleshooting.md`.
+
+`patches/0001-xiaoai-plus-v4.2.patch` holds our changes to a checkout of
+`dudulabubu/lx06-xiaomi-doubao` (MIT, as upstream): crash diagnostics, the
+pthread_detach link fix, sleep wrappers for the 4.9 kernel and an OpenSSL 1.1.1
+compatibility guard. It is a diff to apply to that project, not a redistribution
+of its sources.
+
+`templates/keywords_doubao_repeat_end.txt` is the upstream keyword list with
+four thresholds changed (MIT, as upstream).
